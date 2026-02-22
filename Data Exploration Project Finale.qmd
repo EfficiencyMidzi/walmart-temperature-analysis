@@ -1,0 +1,309 @@
+---
+title: "Data Exploration"
+author: "Efficiency Midzi"
+format: docx
+editor: visual
+---
+
+# Data Exploration Project
+
+### Do Higher Temperatures Causally Affect Weekly Walmart Sales?
+
+## 1. Research Question
+
+The objective of this analysis is to estimate the causal effect of weekly average temperature on weekly sales across 45 Walmart stores between February 2010 and October 2012.
+
+The question is not whether temperature and sales are correlated. Rather, the goal is to determine whether short-run fluctuations in temperature cause changes in weekly sales, holding constant store-specific characteristics and common seasonal demand shocks.
+
+This distinction is crucial because both temperature and sales exhibit strong seasonal patterns, which may generate spurious correlations if not addressed with an appropriate identification strategy.
+
+## 2. Causal Framework
+
+To guide the empirical strategy, I begin with a causal framework rather than a regression.
+
+The causal relationship of interest is:
+
+![](images/clipboard-3946395616.png){width="241"}
+
+However, several potential backdoor paths may bias a naive regression.
+
+### Seasonality as a Confounder
+
+Temperature varies systematically across the calendar year. At the same time, sales may also vary seasonally due to:
+
+-   Back-to-school periods
+
+-   Holiday shopping
+
+-   Summer purchasing patterns
+
+Thus, a backdoor path exists:
+
+![](images/clipboard-1271319730.png){width="240"}
+
+If this path is not blocked, we risk attributing seasonal sales variation to temperature.
+
+### Store Characteristics
+
+Stores differ in:
+
+-   Size
+
+-   Local demographics
+
+-   Long-run demand levels
+
+These persistent differences may correlate with regional climate.
+
+To close these backdoor paths, the empirical strategy includes:
+
+-   **Store fixed effects (γᵢ)** to absorb time-invariant store characteristics
+
+-   **Date fixed effects (δₜ)** to absorb national seasonal and macroeconomic shocks
+
+-   Control variables including Holiday_Flag, CPI, Fuel_Price, and Unemployment
+
+# 3. Data and Variable Construction
+
+The dataset contains weekly sales and regional economic variables for 45 stores.
+
+Key variables include:
+
+-   **Weekly_Sales** (dependent variable)
+
+-   **Temperature**
+
+-   **Holiday_Flag**
+
+-   **CPI**
+
+-   **Fuel_Price**
+
+-   **Unemployment**
+
+### Specification Choice
+
+The dependent variable is measured in levels (Weekly_Sales in dollars). This specification allows the temperature coefficient to be interpreted directly as the dollar change in weekly sales associated with a one-degree Fahrenheit increase in temperature.
+
+Because the regression includes store fixed effects, persistent differences in store size and baseline demand are absorbed. Standard errors are clustered at the store level to account for heteroskedasticity and serial correlation within stores. As a result, the level specification provides economically meaningful magnitudes without compromising identification.
+
+Because sales are reported weekly and temperature is averaged weekly, the contemporaneous specification is appropriate. There is no strong theoretical reason to expect temperature in week *t* to affect sales in future weeks in this retail context.
+
+```{r}
+# ============================================================
+# 3. Data and Variable Construction (LEVELS: no log)
+# ============================================================
+
+library(tidyverse)
+library(lubridate)
+library(fixest)
+
+# Load data using RELATIVE path
+walmart <- read_csv("../data/Walmart_Sales.csv", show_col_types = FALSE)
+
+# Construct analysis variables (NO log_sales)
+walmart <- walmart %>%
+  mutate(
+    Date = dmy(Date),
+    Store = as.factor(Store),
+    Holiday_Flag = as.integer(Holiday_Flag),
+    year  = year(Date),
+    month = month(Date),
+    week  = isoweek(Date),
+
+    # helpful weekly time FE index (recommended for FE models)
+    year_week = paste0(year(Date), "-W", sprintf("%02d", isoweek(Date)))
+  )
+
+# Validity checks
+stopifnot(!anyNA(walmart$Date))
+stopifnot(all(is.finite(walmart$Weekly_Sales)))
+stopifnot(all(is.finite(walmart$Temperature)))
+
+glimpse(walmart)
+
+cat("\nNumber of stores:", n_distinct(walmart$Store), "\n")
+cat("Number of weeks:",  n_distinct(walmart$Date),  "\n")
+
+cat("\nMissing values by column:\n")
+print(colSums(is.na(walmart)))
+```
+
+The dataset contains 6,435 weekly observations across 45 stores over 143 weeks, spanning February 2010 to October 2012. Each store appears consistently throughout the sample period, confirming a balanced panel structure. There are no missing values in the key variables, ensuring that the regression analysis will not be affected by sample attrition or imputation. This clean panel structure supports the use of store and time fixed effects in the empirical strategy.
+
+## 3. Descriptive Evidence (Graphs that guide the regression)
+
+### 3.1 Average sales over time (seasonality + holidays)
+
+```{r}
+walmart_avg <- walmart %>%
+  group_by(Date) %>%
+  summarize(avg_sales = mean(Weekly_Sales, na.rm = TRUE),
+            avg_temp  = mean(Temperature,  na.rm = TRUE))
+
+ggplot(walmart_avg, aes(x = Date, y = avg_sales)) +
+  geom_line() +
+  labs(
+    title = "Average Weekly Sales Over Time",
+    x = "Date",
+    y = "Average Weekly Sales"
+  )
+```
+
+Average weekly sales display clear seasonal patterns, with pronounced spikes during major holiday periods. This is important because temperature also follows a predictable seasonal cycle. Without controlling for time-specific effects, we could mistakenly attribute seasonal demand fluctuations particularly holiday-driven sales spikes to temperature, resulting in biased estimates.
+
+To address this concern, the model includes week (date) fixed effects, which absorb all common seasonal and macroeconomic shocks occurring in a given week. As a result, the estimated temperature coefficient is identified from within-store, short-run weather variation rather than broader seasonal demand patterns.
+
+## 3.2 Sales and Temperature over time (scaled)
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+walmart_avg_scaled <- walmart_avg %>%
+  mutate(
+    temp_01 = (avg_temp - min(avg_temp, na.rm = TRUE)) /
+              (max(avg_temp, na.rm = TRUE) - min(avg_temp, na.rm = TRUE)),
+    temp_scaled = temp_01 * (max(avg_sales, na.rm = TRUE) - min(avg_sales, na.rm = TRUE)) +
+                  min(avg_sales, na.rm = TRUE)
+  )
+
+ggplot(walmart_avg_scaled, aes(x = Date)) +
+  geom_line(aes(y = avg_sales, color = "Avg Sales")) +
+  geom_line(aes(y = temp_scaled, color = "Avg Temp (scaled)"), linetype = "dashed") +
+  labs(
+    title = "Average Weekly Sales and Temperature Over Time ",
+    x = "Date",
+    y = "Sales (USD) / Temperature (scaled)",
+    color = ""
+  ) +
+  theme_minimal()
+```
+
+The figure illustrates that temperature follows a smooth and predictable seasonal cycle, while sales display both seasonal fluctuations and pronounced holiday spikes. Because both variables vary systematically over the calendar year, a simple pooled regression would confound seasonal timing with weather effects. In particular, colder periods coincide with major retail holidays, creating the risk of attributing holiday-driven demand to temperature. This graphical evidence motivates the inclusion of week (date) fixed effects in the regression framework to absorb common seasonal shocks and isolate within-store weather variation.3.3 Pooled scatterplot: Sales vs Temperature
+
+## 3.3 Pooled Relationship Between Sales and Temperature
+
+```{r}
+ggplot(walmart, aes(x = Temperature, y = Weekly_Sales)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm", se = FALSE) +
+  scale_y_continuous(labels = scales::comma) +   # 👈 removes scientific notation
+  labs(
+    title = "Weekly Sales vs Temperature (Pooled)",
+    x = "Temperature (°F)",
+    y = "Weekly Sales (USD)"
+  ) +
+  theme_minimal()
+```
+
+The figure presents a pooled scatter plot of weekly sales against temperature across all stores and weeks. The fitted linear trend is slightly downward sloping, suggesting a weak negative association between temperature and weekly sales in the pooled data. However, the relationship is highly dispersed, with substantial variation in sales at all temperature levels.
+
+Importantly, this pooled association should not be interpreted as causal. The negative slope likely reflects confounding factors, particularly seasonal timing and holiday-driven demand. Colder weeks coincide with major retail holidays such as Thanksgiving and Christmas, during which sales spike sharply. Without controlling for store fixed effects and time-specific effects, a pooled regression conflates seasonal demand fluctuations with temperature variation.
+
+Thus, while the raw data suggest a modest negative correlation, this figure underscores the limitations of pooled analysis and motivates a fixed-effects specification that isolates within-store, short-run temperature fluctuations.
+
+## 4. Causal Diagram (DAG) and Identification Strategy
+
+![](images/clipboard-1831085282.png)
+
+The DAG clarifies the identification strategy. The causal effect of interest is the impact of temperature on weekly sales (Temperature → Weekly_Sales). However, several backdoor paths threaten identification.
+
+First, seasonal timing creates confounding. Calendar time affects both temperature and consumer demand (Date → Temperature and Date → Weekly_Sales). Because both variables follow predictable seasonal cycles, failing to control for time would bias the estimated temperature effect.
+
+Second, persistent store characteristics (Store → Weekly_Sales) may correlate with long-run climate patterns across locations. Larger stores or stores in particular regions may systematically differ in baseline sales levels, creating cross-sectional confounding.
+
+To block these backdoor paths, the empirical specification includes:
+
+-   **Date (week) fixed effects**, which absorb all common seasonal and macroeconomic shocks occurring in a given week.
+
+-   **Store fixed effects**, which remove time-invariant store characteristics such as location, size, and customer composition.
+
+-   **Macroeconomic controls** (CPI, Unemployment, Fuel_Price), which capture broader demand conditions.
+
+-   **Holiday_Flag**, which accounts for discrete retail demand spikes.
+
+Under this framework, identification comes from within-store deviations in temperature over time, after removing common seasonal shocks and persistent store differences. The temperature coefficient is therefore estimated using short-run weather variation rather than cross-sectional or seasonal correlations.
+
+# 5. Regression Analysis (Model Build-Up)
+
+## 5.1 Naive OLS → Controls → Two-way fixed effects (Main Model)
+
+```{r}
+# (1) Naive OLS
+m1_naive <- feols(
+  Weekly_Sales ~ Temperature,
+  data = walmart
+)
+
+# (2) OLS with controls
+m2_controls <- feols(
+  Weekly_Sales ~ Temperature + Holiday_Flag + Fuel_Price + CPI + Unemployment,
+  data = walmart
+)
+
+# (3) Main model: Two-way fixed effects with clustered SEs
+m3_twfe <- feols(
+  Weekly_Sales ~ Temperature + Holiday_Flag + Fuel_Price + CPI + Unemployment | Store + Date,
+  data = walmart,
+  cluster = ~Store
+)
+
+etable(m1_naive, m2_controls, m3_twfe, se.below = TRUE)
+```
+
+### 5.2 Interpretation
+
+The naive regression estimates a negative and statistically significant association between temperature and weekly sales (−1,952), but this model conflates temperature with seasonal timing and store-level differences. Colder weeks coincide with major retail holidays, generating seasonal confounding. After adding observed macroeconomic and holiday controls, the magnitude of the temperature coefficient decreases substantially (−724), suggesting that part of the initial relationship reflected aggregate demand conditions rather than weather itself.
+
+The preferred specification includes store and date fixed effects with standard errors clustered at the store level. Once these fixed effects are introduced, the estimated temperature effect becomes positive and statistically significant. In this two-way fixed effects model, a 1°F increase in temperature increases weekly sales by approximately \$1,611 (SE = 478). Identification comes from within-store deviations in temperature over time, after absorbing common seasonal shocks and time-invariant store characteristics.
+
+# 6. Robustness Checks (Nonlinearity + Timing)
+
+## 6.1 Quadratic (nonlinearity)
+
+```{r}
+m_quad <- feols(
+  Weekly_Sales ~ Temperature + I(Temperature^2) + Fuel_Price + CPI + Unemployment | Store + Date,
+  data = walmart,
+  cluster = ~Store
+)
+
+etable(m3_twfe, m_quad, se.below = TRUE)
+```
+
+To test for potential nonlinear effects of temperature, I estimate a quadratic specification that includes both temperature and its square. The estimated linear term is positive and statistically significant, while the squared term is negative and significant, indicating a concave relationship between temperature and sales. This suggests that sales increase as temperature rises at lower levels, but the marginal effect diminishes at higher temperatures. The implied turning point, computed as −β1/(2β2), occurs at approximately 74°F. Overall, the conclusion that temperature positively affects sales within typical temperature ranges remains robust, but the quadratic model indicates the relationship is not strictly linear.
+
+# 6.2 Lagged temperature (timing)
+
+```{r}
+walmart_lag <- walmart %>%
+  group_by(Store) %>%
+  arrange(Date) %>%
+  mutate(temp_lag1 = lag(Temperature, 1)) %>%
+  ungroup()
+
+m_lag <- feols(
+  Weekly_Sales ~ Temperature + temp_lag1 + Fuel_Price + CPI + Unemployment | Store + Date,
+  data = walmart_lag,
+  cluster = ~Store
+)
+
+etable(m3_twfe, m_lag, se.below = TRUE)
+```
+
+To examine whether the temperature effect operates with a delay, I estimate a specification that includes both contemporaneous and one-week lagged temperature. The contemporaneous coefficient remains positive and statistically significant, though somewhat smaller in magnitude. The lagged temperature coefficient is also positive and statistically significant, indicating that weather effects persist beyond the current week.
+
+The cumulative two-week effect is given by the sum of the contemporaneous and lagged coefficients. Together, these imply that a one-degree increase in temperature increases sales by approximately \$2,628 per store over a two-week horizon. This persistence suggests that temperature influences purchasing behavior with short-run dynamics rather than affecting sales only contemporaneously.
+
+Importantly, the positive cumulative effect reinforces the main finding that temperature has a causal impact on weekly sales and indicates that the results are not driven solely by contemporaneous timing assumptions.
+
+# 7. Executive Interpretation 
+
+The two-way fixed effects estimates indicate that a one-degree Fahrenheit increase in temperature raises weekly sales by approximately \$1,611 per store, holding constant store-specific characteristics and week-specific seasonal shocks. This effect is economically meaningful within realistic seasonal fluctuations: a 10°F increase corresponds to roughly \$16,110more sales per store per week, and across 45 stores this implies approximately \$725,000 in additional system-wide weekly revenue. This estimate reflects short-run within-store temperature fluctuations (not long-run climate shifts) and should be interpreted as an average effect across stores and weeks.
+
+For Walmart management, the implication is not that temperature is the primary determinant of sales, but that it is a predictable, measurable, and actionable input into short-run demand forecasting. Because weather fluctuations generate measurable revenue effects even after controlling for seasonal patterns and macroeconomic conditions, incorporating temperature forecasts into staffing decisions, inventory allocation, and promotional planning could improve operational efficiency and reduce forecast error.
+
+## **8.Conclusion**
+
+After accounting for store-specific differences and common seasonal shocks, higher temperatures have a statistically significant and economically meaningful positive short-run effect on weekly sales in these stores.
